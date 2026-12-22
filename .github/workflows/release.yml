@@ -3,16 +3,39 @@ name: Release APK
 on:
   workflow_dispatch:
   push:
+    branches: [main]
 
 permissions:
   contents: write
 
+concurrency:
+  group: android-release
+  cancel-in-progress: false
+
 jobs:
   build:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
 
     steps:
       - uses: actions/checkout@v5
+
+      - name: Allocate version code
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          release=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq '.[] | select(.tag_name == "rolling") | "rolling " + (.body // "")')
+          code=2
+          if [[ -n $release ]]; then
+            if [[ ! $release =~ versionCode:\ ([1-9][0-9]*) ]]; then
+              echo 'Missing versionCode in the rolling release notes' >&2
+              exit 1
+            fi
+            code=$((BASH_REMATCH[1] + 1))
+          fi
+          echo "VERSION_CODE=$code" >> "$GITHUB_ENV"
 
       - name: Set up JDK
         uses: actions/setup-java@v5
@@ -45,31 +68,44 @@ jobs:
           # Package standalone tarball for release asset
           tar -czvf obe-remote-android.tar.gz -C dist/obe-remote obe-remote
 
-      - name: Decode keystore
-        run: echo "${{ vars.BASE64_RELEASE_JKS }}" | base64 -d > android/app/release.jks
-
       - name: Build release APK
         run: |
           chmod +x android/gradlew
           cd android
-          ./gradlew assembleRelease
+          ./gradlew assembleRelease -PversionCode="$VERSION_CODE"
 
-      - name: Get current date
-        id: date
-        run: echo "short_timestamp=$(date -u +'%y%m%d')" >> $GITHUB_ENV
+      - name: Sign and verify APK
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          : "${SIGNING_KEY:?Missing SIGNING_KEY secret}"
+          KEY_STORE_PASSWORD=$(jq -er '.password | strings | select(length > 0)' <<< "$SIGNING_KEY")
+          export KEY_STORE_PASSWORD
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          jq -er '.keystore | strings | select(length > 0)' <<< "$SIGNING_KEY" | base64 --decode > "$work/signing.keystore"
+          apksigner=$(printf '%s\n' "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)
+          "$apksigner" sign --ks "$work/signing.keystore" \
+            --ks-pass env:KEY_STORE_PASSWORD --key-pass env:KEY_STORE_PASSWORD \
+            --out Sidecar.apk android/app/build/outputs/apk/release/Sidecar.apk
+          "$apksigner" verify Sidecar.apk
 
-      - name: Upload APK to Release
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ env.short_timestamp }}
-          name: "Release ${{ env.short_timestamp }}"
-          body: |
-            Automated build for ${{ env.short_timestamp }} (${{ github.sha }}).
-
-            **Full Changelog**: https://github.com/${{ github.repository }}/commits/${{ env.short_timestamp }}
-          append_body: false
-          make_latest: true
-          files: |
-            android/app/build/outputs/apk/release/Sidecar.apk
-            obe-remote-android.tar.gz
-          overwrite_files: true
+      - name: Publish rolling release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          metadata=android/app/build/outputs/apk/release/output-metadata.json
+          title="Sidecar v$(jq -er '.elements[0].versionName' "$metadata")"
+          notes=$(printf 'versionCode: %s\n\nSource: https://github.com/%s/commit/%s\n' \
+            "$(jq -er '.elements[0].versionCode' "$metadata")" "$GITHUB_REPOSITORY" "$GITHUB_SHA")
+          assets=(Sidecar.apk obe-remote-android.tar.gz)
+          if gh release view rolling > /dev/null 2>&1; then
+            gh release upload rolling "${assets[@]}" --clobber
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/rolling" -f sha="$GITHUB_SHA" -F force=true --silent
+            gh release edit rolling --title "$title" --notes "$notes" --latest
+          else
+            gh release create rolling "${assets[@]}" --target "$GITHUB_SHA" --title "$title" --notes "$notes" --latest
+          fi

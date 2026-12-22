@@ -11,8 +11,8 @@ android {
         applicationId = "com.github.aar0u.sidecar"
         minSdk = 24
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = (project.findProperty("versionCode") as String?)?.toInt() ?: 1
+        versionName = "1.0.$versionCode"
     }
 
     signingConfigs {
